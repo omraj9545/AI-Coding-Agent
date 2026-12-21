@@ -1,17 +1,15 @@
-"""Tests for remote OpenAI-compatible API configuration and preflight validation."""
+"""Tests for API configuration, ChatOpenAI construction, and preflight validation."""
 
 from __future__ import annotations
 
 import os
 from pathlib import Path
-from types import SimpleNamespace
-from typing import Any
 
 import pytest
 
 from agent.cli import _validate_api_settings
 from agent.config import _ENV_MAP, Settings, load_settings
-from agent.llm import LLMClient
+from agent.graph import create_chat_model
 
 
 def test_load_settings_remote_api_env_file(tmp_path: Path) -> None:
@@ -52,29 +50,33 @@ def test_settings_defaults_are_api_first() -> None:
     assert settings.llm_api_key == ""
 
 
-def test_llm_client_non_streaming_omits_extra_body() -> None:
-    """LLMClient sends standard OpenAI parameters without extra_body."""
-    captured_kwargs: list[dict[str, Any]] = []
-
-    class _FakeCompletions:
-        def create(self, **kwargs: Any) -> Any:
-            captured_kwargs.append(kwargs)
-            msg = SimpleNamespace(content="ok", tool_calls=None)
-            choice = SimpleNamespace(message=msg, finish_reason="stop")
-            return SimpleNamespace(choices=[choice])
-
-    fake_openai = SimpleNamespace(chat=SimpleNamespace(completions=_FakeCompletions()))
-    client = LLMClient(
-        base_url="https://openrouter.ai/api/v1",
-        model="openrouter/free",
-        api_key="sk-test-remote-123",
-        stream=False,
-        client=fake_openai,
+def test_create_chat_model_uses_chat_completions_and_localhost_fallback() -> None:
+    """create_chat_model configures ChatOpenAI for OpenAI-compatible Chat Completions."""
+    remote = create_chat_model(
+        Settings(
+            llm_base_url="https://openrouter.ai/api/v1",
+            llm_model="openrouter/free",
+            llm_api_key="sk-test-remote-123",
+            stream=False,
+        )
     )
+    assert remote.openai_api_base == "https://openrouter.ai/api/v1"
+    assert remote.model_name == "openrouter/free"
+    assert remote.streaming is False
+    assert remote.use_responses_api is False
 
-    response = client.chat([{"role": "user", "content": "ping"}])
-    assert response.content == "ok"
-    assert "extra_body" not in captured_kwargs[0]
+    local = create_chat_model(
+        Settings(
+            llm_base_url="http://localhost:8000/v1",
+            llm_model="local-model",
+            llm_api_key="",
+            stream=True,
+        )
+    )
+    assert local.openai_api_base == "http://localhost:8000/v1"
+    assert local.streaming is True
+    assert local.openai_api_key is not None
+    assert local.openai_api_key.get_secret_value() == "not-needed"
 
 
 @pytest.mark.parametrize("api_key", ["", "ollama", "your-api-key-here"])

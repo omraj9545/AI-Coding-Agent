@@ -1,4 +1,4 @@
-"""Workspace-sandboxed pure-Python text search tool."""
+"""Workspace-sandboxed pure-Python text search LangChain tool."""
 
 from __future__ import annotations
 
@@ -6,10 +6,11 @@ import os
 import re
 from pathlib import Path
 
+from langchain_core.tools import StructuredTool
 from pydantic import BaseModel, Field
 
 from agent.permissions import RiskLevel
-from agent.tools.base import PydanticTool, is_sensitive_path, resolve_safe_path
+from agent.tools.base import is_sensitive_path, resolve_safe_path
 
 _SKIP_DIRS = frozenset({".git", ".venv", "__pycache__", "node_modules"})
 
@@ -32,34 +33,30 @@ def _is_binary_file(file_path: Path) -> bool:
         return True
 
 
-class SearchTool(PydanticTool):
-    """Search for literal text or regex matches inside the workspace."""
+def make_search_tool(workspace: Path) -> StructuredTool:
+    """Create the workspace-sandboxed ``search`` LangChain tool."""
 
-    name = "search"
-    description = "Search for text or regex matches inside files in the workspace."
-    risk_level = RiskLevel.READ
-    args_model = SearchArgs
-
-    def __init__(self, workspace: Path) -> None:
-        self.workspace = workspace
-
-    def run(self, args: SearchArgs) -> str:
-        """Recursively search workspace text files, skipping ignored and sensitive paths."""
-        if args.pattern == "":
+    def search(
+        pattern: str,
+        path: str = ".",
+        is_regex: bool = False,
+        case_sensitive: bool = True,
+    ) -> str:
+        if pattern == "":
             return "Error: pattern must not be empty."
 
-        target = resolve_safe_path(self.workspace, args.path)
+        target = resolve_safe_path(workspace, path)
         if not target.exists():
-            return f"Error: Path not found: {args.path}"
+            return f"Error: Path not found: {path}"
 
-        flags = 0 if args.case_sensitive else re.IGNORECASE
-        expr = args.pattern if args.is_regex else re.escape(args.pattern)
+        flags = 0 if case_sensitive else re.IGNORECASE
+        expr = pattern if is_regex else re.escape(pattern)
         try:
             compiled = re.compile(expr, flags)
         except re.error as exc:
             return f"Error: Invalid regex pattern: {exc}"
 
-        workspace_root = self.workspace.resolve()
+        workspace_root = workspace.resolve()
         files: list[Path] = []
         if target.is_file():
             files.append(target)
@@ -89,3 +86,11 @@ class SearchTool(PydanticTool):
                     matches.append(f"{rel_path}:{line_no}: {line}")
 
         return "\n".join(matches) if matches else "No matches found."
+
+    return StructuredTool.from_function(
+        func=search,
+        name="search",
+        description="Search for text or regex matches inside files in the workspace.",
+        args_schema=SearchArgs,
+        metadata={"risk_level": RiskLevel.READ},
+    )

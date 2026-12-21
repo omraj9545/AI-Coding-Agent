@@ -19,6 +19,7 @@ class Settings(BaseModel):
     workspace_dir: Path = Field(default_factory=lambda: Path.cwd().resolve())
     max_turns: int = Field(default=25, ge=1)
     command_timeout: int = Field(default=60, ge=1)
+    web_timeout: int = Field(default=15, ge=1)
     max_tool_output_chars: int = Field(default=12000, ge=100)
 
     @field_validator("workspace_dir", mode="after")
@@ -35,6 +36,7 @@ _ENV_MAP: dict[str, str] = {
     "WORKSPACE_DIR": "workspace_dir",
     "MAX_TURNS": "max_turns",
     "COMMAND_TIMEOUT": "command_timeout",
+    "WEB_TIMEOUT": "web_timeout",
     "MAX_TOOL_OUTPUT_CHARS": "max_tool_output_chars",
 }
 

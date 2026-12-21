@@ -1,10 +1,10 @@
-"""Tests for risk classification and interactive permission prompts."""
+"""Tests for risk classification, dangerous-command detection, and HITL prompting."""
 
 from __future__ import annotations
 
 import pytest
 
-from agent.permissions import PermissionManager, RiskLevel, is_dangerous_command
+from agent.permissions import RiskLevel, is_dangerous_command, prompt_for_approvals
 
 
 @pytest.mark.parametrize(
@@ -43,84 +43,125 @@ def test_is_dangerous_command_allows_safe_commands(command: str) -> None:
     assert is_dangerous_command(command) is None
 
 
-def test_read_is_auto_allowed_without_prompt() -> None:
-    """READ actions never prompt the user."""
-    prompts: list[str] = []
-    manager = PermissionManager(
-        input_fn=lambda p: (prompts.append(p), "n")[1],
-        output_fn=lambda _: None,
-    )
-
-    assert manager.check("read_file", RiskLevel.READ, {"path": "a.py"}) is True
-    assert prompts == []
-
-
-def test_write_prompt_y_n_a_behavior() -> None:
-    """WRITE supports y (once), n (deny), and a (session auto-allow)."""
+def test_prompt_for_approvals_y_n_a_and_batch_auto_allow() -> None:
+    """prompt_for_approvals supports y, n, a, and skips repeat safe prompts in one batch."""
     answers = iter(["y", "n", "a"])
     prompts: list[str] = []
-    manager = PermissionManager(
+    approvals = [
+        {
+            "id": str(idx),
+            "name": "write_file",
+            "risk_level": RiskLevel.WRITE.value,
+            "args": {"path": name},
+        }
+        for idx, name in enumerate(("a", "b", "c", "d"), start=1)
+    ]
+
+    decisions = prompt_for_approvals(
+        approvals,
         input_fn=lambda p: (prompts.append(p), next(answers))[1],
         output_fn=lambda _: None,
     )
 
-    assert manager.check("write_file", RiskLevel.WRITE, {"path": "a.py"}) is True
-    assert manager.check("write_file", RiskLevel.WRITE, {"path": "b.py"}) is False
-    assert manager.check("write_file", RiskLevel.WRITE, {"path": "c.py"}) is True
-    assert manager.check("write_file", RiskLevel.WRITE, {"path": "d.py"}) is True
+    assert decisions == {"1": "y", "2": "n", "3": "a", "4": "y"}
     assert len(prompts) == 3
 
 
-def test_exec_safe_auto_allow_does_not_bypass_dangerous_commands() -> None:
-    """Session auto-allow for safe EXEC never bypasses dangerous commands."""
+def test_prompt_for_approvals_never_auto_allows_dangerous_commands() -> None:
+    """Dangerous commands always warn, prompt even after 'a', and deny 'a'."""
     answers = iter(["a", "a", "y", "n"])
     outputs: list[str] = []
     prompts: list[str] = []
+    approvals = [
+        {
+            "id": "safe",
+            "name": "run_command",
+            "risk_level": RiskLevel.EXEC.value,
+            "args": {"command": "pytest"},
+            "danger_reason": None,
+        },
+        {
+            "id": "danger1",
+            "name": "run_command",
+            "risk_level": RiskLevel.EXEC.value,
+            "args": {"command": "rm -rf /"},
+            "danger_reason": "Recursive forced deletion (rm -rf)",
+        },
+        {
+            "id": "danger2",
+            "name": "run_command",
+            "risk_level": RiskLevel.EXEC.value,
+            "args": {"command": "git reset --hard"},
+            "danger_reason": "Destructive git reset (--hard)",
+        },
+        {
+            "id": "danger3",
+            "name": "run_command",
+            "risk_level": RiskLevel.EXEC.value,
+            "args": {"command": "git push --force origin main"},
+            "danger_reason": "Force push (git push --force / -f)",
+        },
+    ]
 
-    manager = PermissionManager(
+    decisions = prompt_for_approvals(
+        approvals,
         input_fn=lambda p: (prompts.append(p), next(answers))[1],
         output_fn=outputs.append,
     )
 
-    assert manager.check("run_command", RiskLevel.EXEC, {"command": "pytest"}) is True
-    # Subsequent safe command is auto-allowed without prompting.
-    assert manager.check("run_command", RiskLevel.EXEC, {"command": "ls -la"}) is True
-    assert len(prompts) == 1
-
-    # Dangerous command MUST still prompt with a warning even after safe 'a'.
-    # Selecting 'a' on a dangerous command fails safe (denied) and never auto-allows.
-    assert (
-        manager.check("run_command", RiskLevel.EXEC, {"command": "rm -rf /"}) is False
-    )
-    assert len(prompts) == 2
-    assert any(
-        any(word in line.lower() for word in ("warning", "danger", "high"))
-        for line in outputs
-    )
-
-    # Next dangerous command MUST still prompt; 'y' allows once, then 'n' denies.
-    assert (
-        manager.check("run_command", RiskLevel.EXEC, {"command": "git reset --hard"})
-        is True
-    )
-    assert len(prompts) == 3
-    assert (
-        manager.check(
-            "run_command", RiskLevel.EXEC, {"command": "git push --force origin main"}
-        )
-        is False
-    )
+    assert decisions == {"safe": "a", "danger1": "n", "danger2": "y", "danger3": "n"}
     assert len(prompts) == 4
+    assert any("high-risk" in line.lower() for line in outputs)
 
 
-def test_non_interactive_mode_fails_safe() -> None:
-    """Non-TTY mode denies WRITE/EXEC while still allowing READ."""
-    manager = PermissionManager(
+def test_prompt_for_approvals_non_interactive_denies_all() -> None:
+    """Non-TTY sessions fail safe and deny every pending approval."""
+    outputs: list[str] = []
+    approvals = [
+        {
+            "id": "w1",
+            "name": "write_file",
+            "risk_level": RiskLevel.WRITE.value,
+            "args": {"path": "a.py"},
+            "danger_reason": None,
+        },
+        {
+            "id": "e1",
+            "name": "run_command",
+            "risk_level": RiskLevel.EXEC.value,
+            "args": {"command": "pytest"},
+            "danger_reason": None,
+        },
+    ]
+
+    decisions = prompt_for_approvals(
+        approvals,
         input_fn=None,
-        output_fn=lambda _: None,
+        output_fn=outputs.append,
         is_tty=lambda: False,
     )
 
-    assert manager.check("read_file", RiskLevel.READ, {"path": "a.py"}) is True
-    assert manager.check("write_file", RiskLevel.WRITE, {"path": "a.py"}) is False
-    assert manager.check("run_command", RiskLevel.EXEC, {"command": "pytest"}) is False
+    assert decisions == {"w1": "n", "e1": "n"}
+    assert all("non-interactive" in line.lower() for line in outputs)
+
+
+def test_prompt_for_approvals_eof_denies() -> None:
+    """EOF or Ctrl-C during a prompt fails safe and denies."""
+
+    def raise_eof(_: str) -> str:
+        raise EOFError
+
+    decisions = prompt_for_approvals(
+        [
+            {
+                "id": "1",
+                "name": "write_file",
+                "risk_level": RiskLevel.WRITE.value,
+                "args": {"path": "x"},
+                "danger_reason": None,
+            }
+        ],
+        input_fn=raise_eof,
+        output_fn=lambda _: None,
+    )
+    assert decisions == {"1": "n"}

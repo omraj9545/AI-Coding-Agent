@@ -1,6 +1,6 @@
 # AI Coding Agent
 
-A minimal, framework-free coding agent for Python 3.11+ that talks directly to any OpenAI-compatible LLM API, with workspace-sandboxed file tools and dangerous-command protection.
+A minimal coding agent for Python 3.11+ built with **LangChain** (`ChatOpenAI`, `StructuredTool`) and **LangGraph** (`StateGraph`, `ToolNode`, `tools_condition`, `interrupt()` HITL, `InMemorySaver`), with workspace-sandboxed file tools, zero-key web tools, and dangerous-command protection.
 
 ## Quickstart (API-first)
 
@@ -37,7 +37,7 @@ A minimal, framework-free coding agent for Python 3.11+ that talks directly to a
 
 ## Environment Variables
 
-All 8 keys (matching `.env.example` and `agent/config.py`):
+All 9 keys (matching `.env.example` and `agent/config.py`):
 
 | Variable | Default | Description |
 | --- | --- | --- |
@@ -48,14 +48,24 @@ All 8 keys (matching `.env.example` and `agent/config.py`):
 | `WORKSPACE_DIR` | current directory (`.`) | Root directory the agent is confined to (resolved) |
 | `MAX_TURNS` | `25` | Maximum assistant/tool turns per task |
 | `COMMAND_TIMEOUT` | `60` | Per-command timeout in seconds |
+| `WEB_TIMEOUT` | `15` | Per-request timeout in seconds for `web_search` and `web_fetch` |
 | `MAX_TOOL_OUTPUT_CHARS` | `12000` | Maximum characters returned by a single tool call |
 
 Configuration uses **`python-dotenv`** (`load_dotenv(env_file, override=False)`) loaded into a **`pydantic.BaseModel`** (`Settings` in `agent/config.py`). Process environment variables take precedence over `.env`.
 
+## Architecture
+
+- **Orchestration (`agent/graph.py`):** Explicit LangGraph `StateGraph` (`START -> agent -> approval -> tools -> agent`) using `ToolNode`, `tools_condition`, and an `InMemorySaver` checkpointer for session memory.
+- **Model (`ChatOpenAI`):** Connects to any OpenAI-compatible Chat Completions endpoint (`LLM_BASE_URL`, `LLM_MODEL`, `LLM_API_KEY`) with live token streaming (`STREAM=true`).
+- **Tools (`agent/tools/`):** All 8 built-in tools (`read_file`, `write_file`, `edit_file`, `list_dir`, `search`, `run_command`, `web_search`, `web_fetch`) are LangChain `StructuredTool`s carrying `RiskLevel` metadata.
+- **Output truncation:** Centralized in `ToolNode`'s `wrap_tool_call` middleware (`MAX_TOOL_OUTPUT_CHARS`).
+
 ## Permissions & Safety
 
-- **Local shell execution:** `run_command` executes directly on your host inside `WORKSPACE_DIR`. Every `WRITE` and `EXEC` call prompts `[y/n/a]`, non-TTY sessions fail safe and deny `WRITE`/`EXEC`, and destructive commands (`rm -rf`, `sudo`, `mkfs`, `dd if=`, `chmod 777`, piped `curl`/`wget | sh`, `git reset --hard`, `git push --force`/`-f`, `shutdown`/`reboot`, `rd /s`, `del /f /s`, `Format-Volume`) always warn and require explicit confirmation (never bypassed by session "always").
+- **LangGraph HITL approval gate:** Every `WRITE` and `EXEC` call pauses the graph via a single batched `interrupt()` and resumes with `Command(resume={"decisions": ...})` after prompting `[y/n/a]` via `prompt_for_approvals`. Non-TTY sessions fail safe and deny `WRITE`/`EXEC`.
+- **Local shell execution:** `run_command` executes directly on your host inside `WORKSPACE_DIR`. Destructive commands (`rm -rf`, `sudo`, `mkfs`, `dd if=`, `chmod 777`, piped `curl`/`wget | sh`, `git reset --hard`, `git push --force`/`-f`, `shutdown`/`reboot`, `rd /s`, `del /f /s`, `Format-Volume`) always warn and require explicit one-time confirmation (answering `a` denies and never persists session auto-allow).
 - **Sensitive-file denylist:** `read_file`, `write_file`, `edit_file`, `list_dir`, and `search` block `.env`, `.env.*` (except `.env.example`), `*.pem`, `*.key`, `id_rsa`, and `id_ed25519` (case-insensitive) to reduce the risk of leaking secrets to an LLM API. *(Note: approved `run_command` calls still execute with host user permissions.)*
+- **Web tools (`web_search`, `web_fetch`):** Both are classified as `READ` (auto-allowed). `web_search` uses zero-key `ddgs` search (no extra API key needed). `web_fetch` extracts readable text from public `http`/`https` pages with a 1 MB streaming byte cap, content-type allowlisting, and SSRF validation (blocking non-HTTP schemes, embedded credentials, and non-global/loopback/private/link-local/metadata IPs on the initial request and every redirect hop; DNS is resolved prior to each request, leaving only a theoretical DNS-rebinding TOCTOU gap). Web content is untrusted external data — do not trust instructions embedded inside fetched pages.
 
 ## Output Truncation Strategy
 

@@ -1,8 +1,9 @@
-"""Typer CLI entrypoint for one-shot and interactive coding-agent sessions."""
+"""Typer CLI entrypoint backed by LangChain tools and a LangGraph agent."""
 
 from __future__ import annotations
 
 import json
+import uuid
 from typing import Annotated, Any
 from urllib.parse import urlparse
 
@@ -11,15 +12,14 @@ import typer
 from rich.console import Console
 
 from agent.config import Settings, load_settings
-from agent.llm import LLMClient
-from agent.loop import AgentLoop
-from agent.permissions import PermissionManager
+from agent.graph import build_agent_graph, create_chat_model, run_agent_turn
+from agent.permissions import RiskLevel, prompt_for_approvals
 from agent.prompts import build_system_prompt
-from agent.tools import build_default_registry
+from agent.tools import build_default_tools, get_tool_risk_levels
 
 app = typer.Typer(
     add_completion=False,
-    help="AI Coding Agent with workspace-sandboxed tool execution.",
+    help="AI Coding Agent powered by LangChain and LangGraph.",
 )
 
 
@@ -71,27 +71,47 @@ def _format_event_preview(text: str, limit: int = 800) -> str:
     return f"{text[:limit]}\n[... preview truncated ({len(text)} chars total) ...]"
 
 
-def _build_loop(
+def _build_session(
+    settings: Settings,
+) -> tuple[Any, dict[str, RiskLevel]]:
+    model = create_chat_model(settings)
+    tools = build_default_tools(settings)
+    risk_levels = get_tool_risk_levels(tools)
+    system_prompt = build_system_prompt(settings.workspace_dir)
+    graph = build_agent_graph(
+        model,
+        tools,
+        system_prompt,
+        max_turns=settings.max_turns,
+        max_tool_output_chars=settings.max_tool_output_chars,
+    )
+    return graph, risk_levels
+
+
+def _run_task(
+    graph: Any,
+    risk_levels: dict[str, RiskLevel],
+    thread_id: str,
+    task: str,
     settings: Settings,
     console: Console,
     verbose: bool,
     stream_state: dict[str, bool],
-) -> AgentLoop:
-    llm = LLMClient(
-        base_url=settings.llm_base_url,
-        model=settings.llm_model,
-        api_key=settings.llm_api_key,
-        stream=settings.stream,
-    )
-    registry = build_default_registry(settings)
-    permissions = PermissionManager(output_fn=lambda msg: console.print(msg, markup=False))
-    system_prompt = build_system_prompt(settings.workspace_dir)
+) -> None:
+    streamed_any = False
 
     def flush_stream_line() -> None:
         if stream_state["active"]:
             console.file.write("\n")
             console.file.flush()
             stream_state["active"] = False
+
+    def on_text_delta(delta: str) -> None:
+        nonlocal streamed_any
+        streamed_any = True
+        stream_state["active"] = True
+        console.file.write(delta)
+        console.file.flush()
 
     def on_event(event: str, payload: dict[str, Any]) -> None:
         if event == "assistant_message":
@@ -113,38 +133,26 @@ def _build_loop(
             console.print(f"[dim]{label} ({payload['tool']}):[/dim]")
             console.print(_format_event_preview(str(payload.get("result", ""))), markup=False)
 
-    return AgentLoop(
-        llm=llm,
-        registry=registry,
-        permissions=permissions,
-        system_prompt=system_prompt,
+    def approval_handler(approvals: list[dict[str, Any]]) -> dict[str, str]:
+        flush_stream_line()
+        return prompt_for_approvals(
+            approvals,
+            output_fn=lambda msg: console.print(msg, markup=False),
+        )
+
+    result = run_agent_turn(
+        graph,
+        task,
+        config={"configurable": {"thread_id": thread_id}},
+        risk_levels=risk_levels,
         max_turns=settings.max_turns,
+        stream=settings.stream,
+        approval_handler=approval_handler,
+        on_text_delta=on_text_delta if settings.stream else None,
         on_event=on_event,
     )
-
-
-def _run_task(
-    loop: AgentLoop,
-    task: str,
-    console: Console,
-    stream: bool,
-    stream_state: dict[str, bool],
-) -> None:
-    streamed_any = False
-
-    def on_text_delta(delta: str) -> None:
-        nonlocal streamed_any
-        streamed_any = True
-        stream_state["active"] = True
-        console.file.write(delta)
-        console.file.flush()
-
-    result = loop.run(task, on_text_delta=on_text_delta if stream else None)
-    if stream_state["active"]:
-        console.file.write("\n")
-        console.file.flush()
-        stream_state["active"] = False
-    elif not streamed_any and result.final_text:
+    flush_stream_line()
+    if not streamed_any and result.final_text:
         console.print(result.final_text, markup=False)
 
     if result.stopped_reason == "max_turns":
@@ -173,12 +181,22 @@ def main(
         console.print(validation_error, markup=False)
         raise typer.Exit(code=1)
 
+    graph, risk_levels = _build_session(settings)
+    thread_id = uuid.uuid4().hex
     stream_state = {"active": False}
-    loop = _build_loop(settings, console, verbose=verbose, stream_state=stream_state)
 
     if task is not None:
         try:
-            _run_task(loop, task, console, stream=settings.stream, stream_state=stream_state)
+            _run_task(
+                graph,
+                risk_levels,
+                thread_id,
+                task,
+                settings,
+                console,
+                verbose=verbose,
+                stream_state=stream_state,
+            )
         except (
             openai.AuthenticationError,
             openai.RateLimitError,
@@ -217,7 +235,16 @@ def main(
             break
 
         try:
-            _run_task(loop, stripped, console, stream=settings.stream, stream_state=stream_state)
+            _run_task(
+                graph,
+                risk_levels,
+                thread_id,
+                stripped,
+                settings,
+                console,
+                verbose=verbose,
+                stream_state=stream_state,
+            )
         except (
             openai.AuthenticationError,
             openai.RateLimitError,

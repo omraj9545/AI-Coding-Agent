@@ -1,4 +1,4 @@
-"""Risk classification, dangerous-command detection, and interactive permissions."""
+"""Risk classification, dangerous-command detection, and HITL approval prompting."""
 
 from __future__ import annotations
 
@@ -87,73 +87,75 @@ def _summarize_args(args: dict[str, Any], max_len: int = 240) -> str:
     return rendered
 
 
-class PermissionManager:
-    """Handles tool execution approvals with fail-safe non-interactive defaults."""
+def _safe_prompt(input_fn: Callable[[str], str], prompt: str) -> str:
+    try:
+        return input_fn(prompt).strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        return "n"
 
-    def __init__(
-        self,
-        input_fn: Callable[[str], str] | None = None,
-        output_fn: Callable[[str], None] | None = None,
-        is_tty: Callable[[], bool] | None = None,
-    ) -> None:
-        self._has_custom_input = input_fn is not None
-        self._input_fn: Callable[[str], str] = input_fn if input_fn is not None else input
-        self._output_fn: Callable[[str], None] = output_fn if output_fn is not None else print
-        self._is_tty: Callable[[], bool] = is_tty if is_tty is not None else sys.stdin.isatty
-        self._always_allowed: set[RiskLevel] = set()
 
-    def check(self, tool_name: str, risk_level: RiskLevel, args: dict[str, Any]) -> bool:
-        """Return True if the tool call is permitted, prompting the user when required."""
-        if risk_level == RiskLevel.READ:
-            return True
+def prompt_for_approvals(
+    approvals: list[dict[str, Any]],
+    input_fn: Callable[[str], str] | None = None,
+    output_fn: Callable[[str], None] | None = None,
+    is_tty: Callable[[], bool] | None = None,
+) -> dict[str, str]:
+    """Prompt the user for a LangGraph HITL batch and return ``{tool_call_id: decision}``."""
+    has_custom_input = input_fn is not None
+    read_input: Callable[[str], str] = input_fn if input_fn is not None else input
+    emit: Callable[[str], None] = output_fn if output_fn is not None else print
+    check_tty: Callable[[], bool] = is_tty if is_tty is not None else sys.stdin.isatty
 
-        danger_reason: str | None = None
-        if risk_level == RiskLevel.EXEC:
-            command = str(args.get("command", ""))
-            danger_reason = is_dangerous_command(command)
+    decisions: dict[str, str] = {}
+    batch_allowed: set[str] = set()
 
-        if danger_reason is None and risk_level in self._always_allowed:
-            return True
+    for item in approvals:
+        call_id = str(item["id"])
+        tool_name = str(item["name"])
+        risk_value = str(item["risk_level"])
+        args = item.get("args") if isinstance(item.get("args"), dict) else {}
+        danger_reason = item.get("danger_reason")
 
-        if not self._has_custom_input and not self._is_tty():
-            self._output_fn(
-                f"Permission denied for '{tool_name}' ({risk_level.value}): "
+        if danger_reason is None and risk_value in batch_allowed:
+            decisions[call_id] = "y"
+            continue
+
+        if not has_custom_input and not check_tty():
+            emit(
+                f"Permission denied for '{tool_name}' ({risk_value}): "
                 "non-interactive session."
             )
-            return False
+            decisions[call_id] = "n"
+            continue
 
         if danger_reason is not None:
             command = str(args.get("command", ""))
-            self._output_fn("============================================================")
-            self._output_fn(f"HIGH-RISK COMMAND WARNING: {danger_reason}")
-            self._output_fn(f"Tool: {tool_name} ({risk_level.value})")
-            self._output_fn(f"Command: {command}")
-            self._output_fn("Always-allow is disabled for dangerous commands.")
-            self._output_fn("============================================================")
-            reply = self._safe_prompt("Allow this HIGH-RISK command once? [y/n]: ")
+            emit("============================================================")
+            emit(f"HIGH-RISK COMMAND WARNING: {danger_reason}")
+            emit(f"Tool: {tool_name} ({risk_value})")
+            emit(f"Command: {command}")
+            emit("Always-allow is disabled for dangerous commands.")
+            emit("============================================================")
+            reply = _safe_prompt(read_input, "Allow this HIGH-RISK command once? [y/n]: ")
             if reply in {"y", "yes"}:
-                return True
-            if reply in {"a", "always"}:
-                self._output_fn(
-                    "High-risk commands cannot be auto-allowed for the session; denying."
-                )
-            return False
+                decisions[call_id] = "y"
+            else:
+                if reply in {"a", "always"}:
+                    emit("High-risk commands cannot be auto-allowed for the session; denying.")
+                decisions[call_id] = "n"
+            continue
 
-        self._output_fn(
-            f"Permission required: {tool_name} ({risk_level.value}) args={_summarize_args(args)}"
-        )
-        reply = self._safe_prompt(
-            f"Allow {tool_name} ({risk_level.value})? [y=yes / n=no / a=always]: "
+        emit(f"Permission required: {tool_name} ({risk_value}) args={_summarize_args(args)}")
+        reply = _safe_prompt(
+            read_input,
+            f"Allow {tool_name} ({risk_value})? [y=yes / n=no / a=always]: ",
         )
         if reply in {"y", "yes"}:
-            return True
-        if reply in {"a", "always"}:
-            self._always_allowed.add(risk_level)
-            return True
-        return False
+            decisions[call_id] = "y"
+        elif reply in {"a", "always"}:
+            batch_allowed.add(risk_value)
+            decisions[call_id] = "a"
+        else:
+            decisions[call_id] = "n"
 
-    def _safe_prompt(self, prompt: str) -> str:
-        try:
-            return self._input_fn(prompt).strip().lower()
-        except (EOFError, KeyboardInterrupt):
-            return "n"
+    return decisions

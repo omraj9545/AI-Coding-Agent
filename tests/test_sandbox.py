@@ -12,7 +12,7 @@ from agent.tools.base import (
     resolve_safe_path,
     truncate_output,
 )
-from agent.tools.search import SearchArgs, SearchTool
+from agent.tools.search import make_search_tool
 
 
 def test_resolve_safe_path_allows_relative_and_nested(tmp_path: Path) -> None:
@@ -140,7 +140,7 @@ def test_search_skips_sensitive_files(tmp_path: Path) -> None:
     (tmp_path / ".env.example").write_text("SECRET_TOKEN=placeholder\n", encoding="utf-8")
     (tmp_path / "app.py").write_text("SECRET_TOKEN = 'env'\n", encoding="utf-8")
 
-    result = SearchTool(tmp_path).run(SearchArgs(pattern="SECRET_TOKEN"))
+    result = make_search_tool(tmp_path).invoke({"pattern": "SECRET_TOKEN"})
 
     assert ".env.example:1:" in result
     assert "app.py:1:" in result
