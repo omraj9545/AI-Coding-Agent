@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import os
+import re
 from pathlib import Path
+
+MAX_TEXT_FILE_BYTES = 2 * 1024 * 1024  # 2 MiB guard before reading files into memory
+DEFAULT_SKIP_DIRS = frozenset({".git", "__pycache__", ".venv", "node_modules"})
 
 
 class SandboxError(ValueError):
@@ -77,3 +82,68 @@ def truncate_output(text: str, max_chars: int) -> str:
     head = text[:head_len]
     tail = text[-tail_len:] if tail_len > 0 else ""
     return f"{head}{marker}{tail}"
+
+
+def _strip_dot_slash(raw: str) -> str:
+    value = raw.replace("\\", "/")
+    while value.startswith("./"):
+        value = value[2:]
+    return value
+
+
+def _glob_to_regex(pattern: str) -> re.Pattern[str]:
+    """Translate a POSIX-style glob pattern (supporting ``**``) into a compiled regex."""
+    parts: list[str] = ["\\A"]
+    i = 0
+    n = len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch == "*":
+            if i + 1 < n and pattern[i + 1] == "*":
+                if i + 2 < n and pattern[i + 2] == "/":
+                    parts.append("(?:.*/)?")
+                    i += 3
+                else:
+                    parts.append(".*")
+                    i += 2
+            else:
+                parts.append("[^/]*")
+                i += 1
+        elif ch == "?":
+            parts.append("[^/]")
+            i += 1
+        elif ch == "[":
+            j = i + 1
+            if j < n and pattern[j] in {"!", "^"}:
+                j += 1
+            if j < n and pattern[j] == "]":
+                j += 1
+            while j < n and pattern[j] != "]":
+                j += 1
+            if j >= n:
+                parts.append("\\[")
+                i += 1
+            else:
+                stuff = pattern[i + 1 : j].replace("\\", "\\\\")
+                if stuff.startswith("!"):
+                    stuff = "^" + stuff[1:]
+                elif stuff.startswith("^"):
+                    stuff = "\\" + stuff
+                parts.append(f"[{stuff}]")
+                i = j + 1
+        else:
+            parts.append(re.escape(ch))
+            i += 1
+    parts.append("\\Z")
+    flags = re.IGNORECASE if os.name == "nt" else 0
+    return re.compile("".join(parts), flags)
+
+
+def matches_glob(rel_posix: str, pattern: str) -> bool:
+    """Match a relative POSIX path against a glob pattern on Python 3.11+."""
+    norm_path = _strip_dot_slash(rel_posix)
+    norm_pattern = _strip_dot_slash(pattern)
+    if not norm_pattern:
+        return False
+    target = norm_path if "/" in norm_pattern else norm_path.rsplit("/", 1)[-1]
+    return _glob_to_regex(norm_pattern).match(target) is not None

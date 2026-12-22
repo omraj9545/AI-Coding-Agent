@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 from langchain_core.messages import AIMessage
 from langchain_core.tools import StructuredTool
 from langchain_core.utils.function_calling import convert_to_openai_tool
@@ -12,34 +13,49 @@ from langgraph.graph import END, START, StateGraph
 from agent.config import Settings
 from agent.graph import AgentState, _build_tool_node
 from agent.permissions import RiskLevel
+from agent.prompts import build_system_prompt
 from agent.tools import build_default_tools, get_tool_risk_levels
+from agent.tools.base import MAX_TEXT_FILE_BYTES
 from agent.tools.search import make_search_tool
 from agent.tools.shell import make_run_command_tool
 
 
 def test_default_tools_export_openai_schemas_and_risk_metadata() -> None:
-    """All 8 built-in LangChain tools expose valid OpenAI function schemas and risk tiers."""
+    """All 14 built-in LangChain tools expose valid OpenAI function schemas and risk tiers."""
     tools = build_default_tools(Settings())
     names = {tool.name for tool in tools}
     assert names == {
         "read_file",
         "write_file",
         "edit_file",
+        "delete_file",
+        "move_file",
         "list_dir",
+        "glob_files",
         "search",
+        "git_status",
+        "git_diff",
+        "git_log",
         "run_command",
         "web_search",
         "web_fetch",
     }
 
     risks = get_tool_risk_levels(tools)
-    assert risks["read_file"] == RiskLevel.READ
-    assert risks["list_dir"] == RiskLevel.READ
-    assert risks["search"] == RiskLevel.READ
-    assert risks["web_search"] == RiskLevel.READ
-    assert risks["web_fetch"] == RiskLevel.READ
-    assert risks["write_file"] == RiskLevel.WRITE
-    assert risks["edit_file"] == RiskLevel.WRITE
+    for read_tool in (
+        "read_file",
+        "list_dir",
+        "glob_files",
+        "search",
+        "git_status",
+        "git_diff",
+        "git_log",
+        "web_search",
+        "web_fetch",
+    ):
+        assert risks[read_tool] == RiskLevel.READ
+    for write_tool in ("write_file", "edit_file", "delete_file", "move_file"):
+        assert risks[write_tool] == RiskLevel.WRITE
     assert risks["run_command"] == RiskLevel.EXEC
 
     for tool in tools:
@@ -143,3 +159,75 @@ def test_run_command_local_executes_in_workspace(tmp_path: Path) -> None:
 
     assert "hello-local" in result
     assert "0" in result
+
+
+def test_search_upgrades_glob_cap_context_and_size_guard(tmp_path: Path) -> None:
+    """search supports file_glob, max_results, merged context_lines, and skips >2 MiB files."""
+    (tmp_path / "code.py").write_text(
+        "\n".join(
+            [
+                "line 1",
+                "target one",
+                "target two",
+                "line 4",
+                "line 5",
+                "line 6",
+                "target three",
+                "line 8",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "notes.txt").write_text("target ignored by glob\n", encoding="utf-8")
+    (tmp_path / "huge.py").write_bytes(b"target " + (b"x" * MAX_TEXT_FILE_BYTES))
+
+    tool = make_search_tool(tmp_path)
+
+    filtered = tool.invoke({"pattern": "target", "file_glob": "*.py"})
+    assert "code.py:2: target one" in filtered
+    assert "notes.txt" not in filtered
+    assert "huge.py" not in filtered
+
+    capped = tool.invoke({"pattern": "target", "file_glob": "*.py", "max_results": 2})
+    assert "code.py:2: target one" in capped
+    assert "code.py:3: target two" in capped
+    assert "target three" not in capped
+    assert "showing first 2 matches" in capped
+
+    ctx = tool.invoke({"pattern": "target", "file_glob": "*.py", "context_lines": 1})
+    assert "code.py-1- line 1" in ctx
+    assert "code.py:2: target one" in ctx
+    assert "code.py:3: target two" in ctx
+    assert "code.py-4- line 4" in ctx
+    assert "\n--\n" in ctx
+    assert "code.py-6- line 6" in ctx
+    assert "code.py:7: target three" in ctx
+    assert "code.py-8- line 8" in ctx
+
+
+def test_build_system_prompt_includes_os_shell_and_tools(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """System prompt reports OS/shell accurately and guides model to built-in tools."""
+    monkeypatch.setattr("agent.prompts.platform.system", lambda: "Windows")
+    win_prompt = build_system_prompt(tmp_path)
+    assert "OS: Windows" in win_prompt
+    assert "Shell: cmd.exe" in win_prompt
+    assert "avoid POSIX-only" in win_prompt
+    for tool_name in (
+        "glob_files",
+        "delete_file",
+        "move_file",
+        "git_status",
+        "git_diff",
+        "git_log",
+    ):
+        assert tool_name in win_prompt
+
+    monkeypatch.setattr("agent.prompts.platform.system", lambda: "Linux")
+    linux_prompt = build_system_prompt(tmp_path)
+    assert "OS: Linux" in linux_prompt
+    assert "Shell: /bin/sh" in linux_prompt
+    assert "cmd.exe" not in linux_prompt
