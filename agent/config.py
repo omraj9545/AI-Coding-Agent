@@ -6,7 +6,9 @@ import os
 from pathlib import Path
 
 from dotenv import load_dotenv
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+from agent.tools.base import is_sensitive_path
 
 
 class Settings(BaseModel):
@@ -20,12 +22,31 @@ class Settings(BaseModel):
     max_turns: int = Field(default=25, ge=1)
     command_timeout: int = Field(default=60, ge=1)
     web_timeout: int = Field(default=15, ge=1)
-    max_tool_output_chars: int = Field(default=12000, ge=100)
+    max_tool_output_chars: int = Field(default=100000, ge=100)
+    history_file: Path = Field(default=Path(".agent/history.md"))
+    goal_file: Path = Field(default=Path(".agent/goal.md"))
 
     @field_validator("workspace_dir", mode="after")
     @classmethod
     def _resolve_workspace_dir(cls, value: Path) -> Path:
         return value.expanduser().resolve()
+
+    @model_validator(mode="after")
+    def _resolve_memory_files(self) -> Settings:
+        for attr in ("history_file", "goal_file"):
+            raw = getattr(self, attr).expanduser()
+            resolved = raw.resolve() if raw.is_absolute() else (self.workspace_dir / raw).resolve()
+            check_target = (
+                resolved.relative_to(self.workspace_dir)
+                if resolved.is_relative_to(self.workspace_dir)
+                else Path(resolved.name)
+            )
+            if is_sensitive_path(check_target):
+                raise ValueError(f"{attr} cannot target a sensitive file: {raw}")
+            setattr(self, attr, resolved)
+        if self.history_file == self.goal_file:
+            raise ValueError("history_file and goal_file must be different paths.")
+        return self
 
 
 _ENV_MAP: dict[str, str] = {
@@ -38,6 +59,8 @@ _ENV_MAP: dict[str, str] = {
     "COMMAND_TIMEOUT": "command_timeout",
     "WEB_TIMEOUT": "web_timeout",
     "MAX_TOOL_OUTPUT_CHARS": "max_tool_output_chars",
+    "HISTORY_FILE": "history_file",
+    "GOAL_FILE": "goal_file",
 }
 
 

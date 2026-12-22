@@ -15,12 +15,12 @@ You type a task
 1. The AI "brain" thinks about what to do
    │
    ▼
-2. It picks a tool (like reading a file or checking Git)
+2. It picks a tool
    │
    ▼
 3. Safety Gate:
-   - Safe tools (reading & searching) run right away
-   - Risky tools (changing/deleting files or running commands) ASK YOU FIRST
+   - Safe tools (reading & searching)
+   - Risky tools (changing/deleting files or running commands)
    │
    ▼
 4. The tool returns its answer (trimmed if it's way too long)
@@ -61,6 +61,8 @@ Under the hood, it's built in Python (3.11+) using **LangChain** (to connect to 
    # Start a back-and-forth chat (type 'exit' or 'quit' to leave)
    uv run agent
    ```
+
+> **Tip:** Press `Ctrl+C` while the agent is responding to **pause** it, then choose `r` to **resume** or `s` (or `Ctrl+C` again) to **stop** cleanly without losing your chat history.
 
 ### AI Providers You Can Use
 
@@ -123,13 +125,13 @@ These change files in your folder, so the agent pauses and asks `[y/n/a]` before
 - **Stays inside one folder (a "sandbox"):** All file, search, and Git tools stay locked inside `WORKSPACE_DIR` so the agent can't wander around your computer. *(Approved `run_command` calls still run directly on your computer, so read them carefully before pressing `y`!)*
 - **Protects secret files:** Tools like `read_file`, `write_file`, `edit_file`, `delete_file`, `move_file`, `list_dir`, `glob_files`, `search`, `git_diff`, and `git_log` block or skip secret-looking files (`.env`, `.env.*` except `.env.example`, `*.pem`, `*.key`, `id_rsa`, and `id_ed25519`) so passwords and keys aren't accidentally sent to an AI service.
 - **Careful on the web:** `web_fetch` only visits public `http`/`https` websites (it blocks private home-network or computer-only addresses, logins inside URLs, and weird file types). The agent also treats webpage text like untrusted notes — it won't blindly obey instructions hidden on a website.
-- **No giant walls of text:** If a tool spits out more than `MAX_TOOL_OUTPUT_CHARS` (default: `12,000` characters), the agent keeps the **first 75%** and the **last 25%** with `[... truncated N chars ...]` in the middle. That way you still see the start of the output *and* any error message at the end.
+- **No giant walls of text:** If a tool spits out more than `MAX_TOOL_OUTPUT_CHARS` (default: `100,000` characters), the agent keeps the **first 75%** and the **last 25%** with `[... truncated N chars ...]` in the middle. That way you still see the start of the output *and* any error message at the end.
 
 ---
 
 ## Settings (`.env` Variables)
 
-These 9 settings go in your `.env` file (matching `.env.example` and `agent/config.py`). Real environment variables on your computer override `.env`.
+These 11 settings go in your `.env` file (matching `.env.example` and `agent/config.py`). Real environment variables on your computer override `.env`.
 
 | Setting | Default | What it controls |
 | --- | --- | --- |
@@ -141,7 +143,9 @@ These 9 settings go in your `.env` file (matching `.env.example` and `agent/conf
 | `MAX_TURNS` | `25` | Max back-and-forth steps per task so it doesn't loop forever. |
 | `COMMAND_TIMEOUT` | `60` | Max seconds a command or Git check can run before stopping. |
 | `WEB_TIMEOUT` | `15` | Max seconds to wait for `web_search` or `web_fetch`. |
-| `MAX_TOOL_OUTPUT_CHARS` | `12000` | Max characters a single tool can return at once. |
+| `MAX_TOOL_OUTPUT_CHARS` | `100000` | Max characters a single tool can return at once. |
+| `HISTORY_FILE` | `.agent/history.md` | Rolling session summary file updated automatically after each turn (loaded at startup). |
+| `GOAL_FILE` | `.agent/goal.md` | Rolling goal file updated automatically after each turn (loaded at startup). |
 
 ---
 
@@ -149,7 +153,8 @@ These 9 settings go in your `.env` file (matching `.env.example` and `agent/conf
 
 - `agent/cli.py` — Runs the terminal command (`uv run agent`).
 - `agent/config.py` — Reads your `.env` settings.
-- `agent/graph.py` — Runs the main AI loop, approval pauses, and chat memory.
+- `agent/graph.py` — Runs the main AI loop, approval pauses, `Ctrl+C` pause/resume/stop handling, and chat memory.
+- `agent/memory.py` — Reads and automatically updates the rolling history summary and goal files after every turn.
 - `agent/permissions.py` — Decides risk levels, spots scary commands, and asks `[y/n/a]`.
 - `agent/prompts.py` — Gives the AI its instructions (including which OS/shell you're on).
 - `agent/tools/` — Contains all 14 tools (files, search, Git, shell, and web) plus the sandbox & text-trimming helpers.

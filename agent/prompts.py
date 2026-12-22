@@ -6,8 +6,8 @@ import platform
 from pathlib import Path
 
 
-def build_system_prompt(workspace: Path) -> str:
-    """Build the system prompt with the workspace path, OS/shell hint, and safety rules."""
+def build_system_prompt(workspace: Path, *, memory_context: str = "") -> str:
+    """Build the system prompt with workspace path, OS/shell hints, safety rules, and memory."""
     resolved = workspace.resolve()
     system_name = platform.system() or "Unknown"
     if system_name == "Windows":
@@ -20,7 +20,7 @@ def build_system_prompt(workspace: Path) -> str:
         shell_name = "/bin/sh"
         shell_guidance = ""
 
-    return (
+    base_prompt = (
         "You are a concise, careful local coding assistant operating inside a single workspace.\n\n"
         f"Workspace root: {resolved}\n"
         f"OS: {system_name}\n"
@@ -48,3 +48,6 @@ def build_system_prompt(workspace: Path) -> str:
         "- Be extra cautious with shell commands because they are not container-isolated.\n"
         "- Keep final responses concise and grounded in actual tool output."
     )
+    if memory_context.strip():
+        return f"{base_prompt}\n\n{memory_context.strip()}"
+    return base_prompt

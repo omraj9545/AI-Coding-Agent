@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import io
+import threading
 from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any
@@ -13,8 +15,16 @@ from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResu
 from langchain_core.runnables import Runnable
 from langchain_core.tools import BaseTool, StructuredTool
 from pydantic import Field
+from rich.console import Console
 
-from agent.graph import DENIED_MESSAGE, build_agent_graph, run_agent_turn
+from agent.cli import _prompt_pause_action
+from agent.graph import (
+    DENIED_MESSAGE,
+    STOPPED_MESSAGE,
+    PauseAction,
+    build_agent_graph,
+    run_agent_turn,
+)
 from agent.permissions import RiskLevel
 from agent.tools import get_tool_risk_levels
 from agent.tools.fs import make_read_file_tool, make_write_file_tool
@@ -348,3 +358,310 @@ def test_graph_checkpointer_preserves_multi_turn_history() -> None:
     assert "My name is Ada" in second_call_texts
     assert "Nice to meet you." in second_call_texts
     assert "What is my name?" in second_call_texts
+
+
+def test_pause_mid_stream_and_resume_preserves_all_deltas() -> None:
+    """KeyboardInterrupt mid-stream pauses output and resuming delivers every buffered token."""
+    allow_rest = threading.Event()
+
+    class _ChunkedModel(_ScriptedChatModel):
+        def _stream(
+            self,
+            messages: list[BaseMessage],
+            stop: list[str] | None = None,
+            run_manager: CallbackManagerForLLMRun | None = None,
+            **kwargs: Any,
+        ) -> Iterator[ChatGenerationChunk]:
+            self.call_history.append(list(messages))
+            yield ChatGenerationChunk(message=AIMessageChunk(content="Alpha "))
+            allow_rest.wait(timeout=2.0)
+            for piece in ("Beta ", "Gamma."):
+                yield ChatGenerationChunk(message=AIMessageChunk(content=piece))
+
+    model = _ChunkedModel(responses=[])
+    graph = build_agent_graph(model, [], "sys")
+    deltas: list[str] = []
+    pause_calls = 0
+
+    def on_delta(piece: str) -> None:
+        deltas.append(piece)
+        if len(deltas) == 1:
+            raise KeyboardInterrupt
+
+    def pause_handler() -> PauseAction:
+        nonlocal pause_calls
+        pause_calls += 1
+        allow_rest.set()
+        return "resume"
+
+    result = run_agent_turn(
+        graph,
+        "Stream words",
+        config={"configurable": {"thread_id": "pause-resume-1"}},
+        stream=True,
+        on_text_delta=on_delta,
+        pause_handler=pause_handler,
+    )
+
+    assert pause_calls == 1
+    assert result.stopped_reason == "completed"
+    assert "".join(deltas) == "Alpha Beta Gamma."
+    assert result.final_text == "Alpha Beta Gamma."
+
+
+def test_pause_mid_stream_and_stop_keeps_history_valid() -> None:
+    """Stopping mid-stream omits unseen tail text and leaves the thread usable for next turn."""
+    allow_rest = threading.Event()
+
+    class _ChunkedOrReplyModel(_ScriptedChatModel):
+        def _stream(
+            self,
+            messages: list[BaseMessage],
+            stop: list[str] | None = None,
+            run_manager: CallbackManagerForLLMRun | None = None,
+            **kwargs: Any,
+        ) -> Iterator[ChatGenerationChunk]:
+            self.call_history.append(list(messages))
+            if len(self.call_history) == 1:
+                yield ChatGenerationChunk(message=AIMessageChunk(content="First "))
+                allow_rest.wait(timeout=2.0)
+                for piece in ("Second ", "Third."):
+                    yield ChatGenerationChunk(message=AIMessageChunk(content=piece))
+                return
+            yield ChatGenerationChunk(message=AIMessageChunk(content="Next reply."))
+
+    model = _ChunkedOrReplyModel(responses=[])
+    graph = build_agent_graph(model, [], "sys")
+    cfg = {"configurable": {"thread_id": "pause-stop-1"}}
+    deltas: list[str] = []
+    events: list[tuple[str, dict[str, Any]]] = []
+
+    def on_delta(piece: str) -> None:
+        deltas.append(piece)
+        raise KeyboardInterrupt
+
+    def pause_handler() -> PauseAction:
+        allow_rest.set()
+        return "stop"
+
+    stopped = run_agent_turn(
+        graph,
+        "Tell a story",
+        config=cfg,
+        stream=True,
+        on_text_delta=on_delta,
+        pause_handler=pause_handler,
+        on_event=lambda name, payload: events.append((name, payload)),
+    )
+
+    assert stopped.stopped_reason == "stopped"
+    assert deltas == ["First "]
+    assert stopped.final_text == "First "
+    assert events[-1] == ("completed", {"turn": 0, "stopped_reason": "stopped"})
+
+    snapshot = graph.get_state(cfg)
+    assert isinstance(snapshot.values["messages"][-1], AIMessage)
+    assert "First " in snapshot.values["messages"][-1].content
+    assert "Third." not in snapshot.values["messages"][-1].content
+    assert STOPPED_MESSAGE in snapshot.values["messages"][-1].content
+
+    follow_up = run_agent_turn(
+        graph,
+        "New question",
+        config=cfg,
+        stream=True,
+        on_text_delta=deltas.append,
+        pause_handler=lambda: "resume",
+    )
+    assert follow_up.stopped_reason == "completed"
+    assert follow_up.final_text == "Next reply."
+
+
+def test_pause_blocks_next_tool_execution_until_resumed_or_stopped() -> None:
+    """Stopping while paused after tool 1 prevents subsequent LLM turns from running."""
+    tool_started = threading.Event()
+    allow_tool_finish = threading.Event()
+    tool_calls: list[str] = []
+
+    def slow_read(label: str) -> str:
+        tool_calls.append(label)
+        tool_started.set()
+        allow_tool_finish.wait(timeout=2.0)
+        return f"read:{label}"
+
+    slow_tool = StructuredTool.from_function(
+        func=slow_read,
+        name="slow_read",
+        description="Read slowly.",
+        metadata={"risk_level": RiskLevel.READ},
+    )
+    model = _ScriptedChatModel(
+        responses=[
+            AIMessage(
+                content="",
+                tool_calls=[{"id": "r1", "name": "slow_read", "args": {"label": "one"}}],
+            ),
+            AIMessage(content="Should not run when stopped."),
+        ]
+    )
+    graph = build_agent_graph(model, [slow_tool], "sys")
+    cfg = {"configurable": {"thread_id": "pause-tool-stop"}}
+    paused_once = False
+
+    def on_event(name: str, payload: dict[str, Any]) -> None:
+        nonlocal paused_once
+        if name == "tool_call" and not paused_once:
+            paused_once = True
+            assert tool_started.wait(timeout=2.0)
+            raise KeyboardInterrupt
+
+    def pause_handler() -> PauseAction:
+        allow_tool_finish.set()
+        return "stop"
+
+    result = run_agent_turn(
+        graph,
+        "Run slow tool",
+        config=cfg,
+        risk_levels={"slow_read": RiskLevel.READ},
+        stream=False,
+        on_event=on_event,
+        pause_handler=pause_handler,
+    )
+
+    assert result.stopped_reason == "stopped"
+    assert tool_calls == ["one"]
+    # Second LLM response must never have been invoked after stopping.
+    assert len(model.call_history) == 1
+    assert len(model.responses) == 1
+
+
+def test_stop_during_approval_interrupt_clears_dangling_tool_call(tmp_path: Path) -> None:
+    """Stopping during an approval interrupt fills unanswered tool_calls and unlocks the thread."""
+    tools = [make_write_file_tool(tmp_path)]
+    model = _ScriptedChatModel(
+        responses=[
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "id": "w1",
+                        "name": "write_file",
+                        "args": {"path": "blocked.txt", "content": "nope"},
+                    }
+                ],
+            ),
+            AIMessage(content="Recovered cleanly."),
+        ]
+    )
+    graph = build_agent_graph(model, tools, "sys")
+    cfg = {"configurable": {"thread_id": "pause-approval-stop"}}
+
+    def interrupt_approval(_: list[dict[str, Any]]) -> dict[str, str]:
+        raise KeyboardInterrupt
+
+    stopped = run_agent_turn(
+        graph,
+        "Write blocked.txt",
+        config=cfg,
+        risk_levels=get_tool_risk_levels(tools),
+        stream=False,
+        approval_handler=interrupt_approval,
+        pause_handler=lambda: "stop",
+    )
+
+    assert stopped.stopped_reason == "stopped"
+    assert not (tmp_path / "blocked.txt").exists()
+
+    snapshot = graph.get_state(cfg)
+    assert snapshot.interrupts == ()
+    messages = snapshot.values["messages"]
+    tool_msgs = [m for m in messages if isinstance(m, ToolMessage)]
+    assert len(tool_msgs) == 1
+    assert tool_msgs[0].tool_call_id == "w1"
+    assert tool_msgs[0].content == STOPPED_MESSAGE
+    assert isinstance(messages[-1], AIMessage)
+
+    follow_up = run_agent_turn(
+        graph,
+        "Say recovered",
+        config=cfg,
+        risk_levels=get_tool_risk_levels(tools),
+        stream=False,
+        pause_handler=lambda: "resume",
+    )
+    assert follow_up.stopped_reason == "completed"
+    assert follow_up.final_text == "Recovered cleanly."
+
+
+def test_resume_during_approval_interrupt_reprompts_and_executes(tmp_path: Path) -> None:
+    """Resuming after Ctrl+C in a custom approval handler re-prompts and completes the tool."""
+    tools = [make_write_file_tool(tmp_path)]
+    model = _ScriptedChatModel(
+        responses=[
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "id": "w2",
+                        "name": "write_file",
+                        "args": {"path": "ok.txt", "content": "saved"},
+                    }
+                ],
+            ),
+            AIMessage(content="Saved."),
+        ]
+    )
+    graph = build_agent_graph(model, tools, "sys")
+    attempts = 0
+
+    def approval_handler(_: list[dict[str, Any]]) -> dict[str, str]:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise KeyboardInterrupt
+        return {"w2": "y"}
+
+    result = run_agent_turn(
+        graph,
+        "Write ok.txt",
+        config={"configurable": {"thread_id": "pause-approval-resume"}},
+        risk_levels=get_tool_risk_levels(tools),
+        stream=False,
+        approval_handler=approval_handler,
+        pause_handler=lambda: "resume",
+    )
+
+    assert attempts == 2
+    assert result.stopped_reason == "completed"
+    assert result.final_text == "Saved."
+    assert (tmp_path / "ok.txt").read_text(encoding="utf-8") == "saved"
+
+
+def test_prompt_pause_action_variants() -> None:
+    """CLI pause prompt retries invalid input, accepts r/s, and fails safe on EOF/non-TTY."""
+    console = Console(file=io.StringIO(), force_terminal=False)
+    stream_state = {"active": True}
+    replies = iter(["x", "r"])
+
+    assert (
+        _prompt_pause_action(
+            console,
+            stream_state,
+            input_fn=lambda _: next(replies),
+        )
+        == "resume"
+    )
+    assert stream_state["active"] is False
+
+    assert _prompt_pause_action(console, stream_state, input_fn=lambda _: "stop") == "stop"
+
+    def raise_eof(_: str) -> str:
+        raise EOFError
+
+    def raise_interrupt(_: str) -> str:
+        raise KeyboardInterrupt
+
+    assert _prompt_pause_action(console, stream_state, input_fn=raise_eof) == "stop"
+    assert _prompt_pause_action(console, stream_state, input_fn=raise_interrupt) == "stop"
+    assert _prompt_pause_action(console, stream_state, is_tty=lambda: False) == "stop"
