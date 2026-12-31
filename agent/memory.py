@@ -12,6 +12,7 @@ from typing import Any
 
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage
+from langchain_core.runnables import RunnableConfig
 
 from agent.tools.base import truncate_output
 
@@ -201,6 +202,7 @@ class SessionMemory:
         assistant_reply: str,
         tool_events: Sequence[str],
         stopped_reason: str,
+        config: RunnableConfig | None = None,
     ) -> tuple[str, str] | None:
         """Ask ``model`` to merge the completed turn into the rolling history and goal files."""
         current_history, current_goal = self.load()
@@ -212,7 +214,10 @@ class SessionMemory:
             tool_events=tool_events,
             stopped_reason=stopped_reason,
         )
-        response = model.invoke(messages)
+        if config is not None:
+            response = model.invoke(messages, config=config)
+        else:
+            response = model.invoke(messages)
         parsed = parse_memory_update(_extract_response_text(response.content))
         if parsed is None:
             return None

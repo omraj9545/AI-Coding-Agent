@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextvars
 import queue
 import threading
 from collections.abc import Callable, Sequence
@@ -645,7 +646,13 @@ def run_agent_turn(
         finally:
             _ACTIVE_PAUSE_CONTROLLER.reset(token)
 
-    worker = threading.Thread(target=worker_main, name="agent-turn-worker", daemon=True)
+    ctx = contextvars.copy_context()
+    worker = threading.Thread(
+        target=ctx.run,
+        args=(worker_main,),
+        name="agent-turn-worker",
+        daemon=True,
+    )
     worker.start()
 
     turns = 0

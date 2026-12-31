@@ -149,6 +149,27 @@ These 11 settings go in your `.env` file (matching `.env.example` and `agent/con
 
 ---
 
+## Observability (LangSmith)
+
+Tracing is optional and disabled by default. To send run traces to [LangSmith](https://smith.langchain.com/), uncomment these variables in `.env` (loaded automatically by `python-dotenv` on startup):
+
+```dotenv
+LANGSMITH_TRACING=true
+LANGSMITH_API_KEY=lsv2_pt_your_key_here
+LANGSMITH_PROJECT=ai-coding-agent
+LANGSMITH_ENDPOINT=https://api.smith.langchain.com
+```
+
+### What gets traced
+
+- **Graph turns (`coding_agent_turn`)** and **human-in-the-loop approval resumes**, grouped by `thread_id` with `cli` and model tags plus `thread_id`, `model`, `workspace`, and `stream` metadata.
+- **Session memory updates (`memory_update`)**, tagged with `cli`, `memory`, and the active model, plus `thread_id`, `model`, and `workspace` metadata.
+- **Automatic flush on exit**: the CLI calls `wait_for_all_tracers()` in a `finally` block so queued traces flush before exiting (normal completion, API errors, `KeyboardInterrupt`, and interactive exit).
+
+> **Privacy & security:** When enabled, traces send prompts, `read_file` contents, `git_diff` output, `run_command` output, and `web_fetch` content to the configured LangSmith endpoint. Disable tracing with `LANGSMITH_TRACING=false`, hide trace inputs with `LANGCHAIN_HIDE_INPUTS=true`, or point `LANGSMITH_ENDPOINT` to an EU or self-hosted LangSmith instance when needed.
+
+---
+
 ## Project Layout 
 
 - `agent/cli.py` — Runs the terminal command (`uv run agent`).

@@ -11,6 +11,8 @@ from urllib.parse import urlparse
 
 import openai
 import typer
+from langchain_core.runnables import RunnableConfig
+from langchain_core.tracers.langchain import wait_for_all_tracers
 from rich.console import Console
 
 from agent.config import Settings, load_settings
@@ -72,6 +74,14 @@ def _format_event_preview(text: str, limit: int = 800) -> str:
     if len(text) <= limit:
         return text
     return f"{text[:limit]}\n[... preview truncated ({len(text)} chars total) ...]"
+
+
+def _flush_tracers() -> None:
+    """Flush queued LangSmith/LangChain tracer callbacks before CLI exit."""
+    try:
+        wait_for_all_tracers()
+    except Exception:
+        pass
 
 
 def _build_session(
@@ -190,10 +200,21 @@ def _run_task(
             output_fn=lambda msg: console.print(msg, markup=False),
         )
 
+    run_config: RunnableConfig = {
+        "configurable": {"thread_id": thread_id},
+        "run_name": "coding_agent_turn",
+        "tags": ["cli", settings.llm_model],
+        "metadata": {
+            "thread_id": thread_id,
+            "model": settings.llm_model,
+            "workspace": str(settings.workspace_dir),
+            "stream": settings.stream,
+        },
+    }
     result = run_agent_turn(
         graph,
         task,
-        config={"configurable": {"thread_id": thread_id}},
+        config=run_config,
         risk_levels=risk_levels,
         max_turns=settings.max_turns,
         stream=settings.stream,
@@ -214,6 +235,15 @@ def _run_task(
         console.print("[yellow]Response stopped.[/yellow]")
 
     if result.stopped_reason != "stopped" and model is not None and memory is not None:
+        memory_config: RunnableConfig = {
+            "run_name": "memory_update",
+            "tags": ["cli", "memory", settings.llm_model],
+            "metadata": {
+                "thread_id": thread_id,
+                "model": settings.llm_model,
+                "workspace": str(settings.workspace_dir),
+            },
+        }
         try:
             updated = memory.update_after_turn(
                 model,
@@ -221,6 +251,7 @@ def _run_task(
                 assistant_reply=result.final_text,
                 tool_events=tool_events,
                 stopped_reason=result.stopped_reason,
+                config=memory_config,
             )
         except KeyboardInterrupt:
             console.print("[yellow]Memory update skipped.[/yellow]")
@@ -259,88 +290,91 @@ def main(
     thread_id = uuid.uuid4().hex
     stream_state = {"active": False}
 
-    if task is not None:
-        try:
-            stopped_reason = _run_task(
-                graph,
-                risk_levels,
-                thread_id,
-                task,
-                settings,
-                console,
-                verbose=verbose,
-                stream_state=stream_state,
-                model=model,
-                memory=memory,
-            )
-        except (
-            openai.AuthenticationError,
-            openai.RateLimitError,
-            openai.APIConnectionError,
-            openai.APIStatusError,
-        ) as exc:
-            if stream_state["active"]:
-                console.file.write("\n")
-                console.file.flush()
-                stream_state["active"] = False
-            console.print("[bold red]API error:[/bold red] ", end="")
-            console.print(_format_api_error(exc, settings), markup=False)
-            raise typer.Exit(code=1) from None
-        except KeyboardInterrupt:
-            console.print("\n[yellow]Interrupted.[/yellow]")
-            raise typer.Exit(code=130) from None
-        if stopped_reason == "stopped":
-            raise typer.Exit(code=130)
-        return
+    try:
+        if task is not None:
+            try:
+                stopped_reason = _run_task(
+                    graph,
+                    risk_levels,
+                    thread_id,
+                    task,
+                    settings,
+                    console,
+                    verbose=verbose,
+                    stream_state=stream_state,
+                    model=model,
+                    memory=memory,
+                )
+            except (
+                openai.AuthenticationError,
+                openai.RateLimitError,
+                openai.APIConnectionError,
+                openai.APIStatusError,
+            ) as exc:
+                if stream_state["active"]:
+                    console.file.write("\n")
+                    console.file.flush()
+                    stream_state["active"] = False
+                console.print("[bold red]API error:[/bold red] ", end="")
+                console.print(_format_api_error(exc, settings), markup=False)
+                raise typer.Exit(code=1) from None
+            except KeyboardInterrupt:
+                console.print("\n[yellow]Interrupted.[/yellow]")
+                raise typer.Exit(code=130) from None
+            if stopped_reason == "stopped":
+                raise typer.Exit(code=130)
+            return
 
-    console.print(
-        f"[bold green]AI Coding Agent[/bold green] | model={settings.llm_model} "
-        f"| workspace={settings.workspace_dir}"
-    )
-    console.print(
-        f"[dim]Memory: history={settings.history_file} | goal={settings.goal_file}[/dim]"
-    )
-    console.print(
-        "[dim]Press Ctrl+C while responding to pause. Type 'exit' or 'quit' to leave.[/dim]"
-    )
+        console.print(
+            f"[bold green]AI Coding Agent[/bold green] | model={settings.llm_model} "
+            f"| workspace={settings.workspace_dir}"
+        )
+        console.print(
+            f"[dim]Memory: history={settings.history_file} | goal={settings.goal_file}[/dim]"
+        )
+        console.print(
+            "[dim]Press Ctrl+C while responding to pause. Type 'exit' or 'quit' to leave.[/dim]"
+        )
 
-    while True:
-        try:
-            user_input = console.input("[bold cyan]you>[/bold cyan] ")
-        except (EOFError, KeyboardInterrupt):
-            console.print("\n[dim]Bye.[/dim]")
-            break
+        while True:
+            try:
+                user_input = console.input("[bold cyan]you>[/bold cyan] ")
+            except (EOFError, KeyboardInterrupt):
+                console.print("\n[dim]Bye.[/dim]")
+                break
 
-        stripped = user_input.strip()
-        if not stripped:
-            continue
-        if stripped.lower() in {"exit", "quit"}:
-            break
+            stripped = user_input.strip()
+            if not stripped:
+                continue
+            if stripped.lower() in {"exit", "quit"}:
+                break
 
-        try:
-            _run_task(
-                graph,
-                risk_levels,
-                thread_id,
-                stripped,
-                settings,
-                console,
-                verbose=verbose,
-                stream_state=stream_state,
-                model=model,
-                memory=memory,
-            )
-        except (
-            openai.AuthenticationError,
-            openai.RateLimitError,
-            openai.APIConnectionError,
-            openai.APIStatusError,
-        ) as exc:
-            if stream_state["active"]:
-                console.file.write("\n")
-                console.file.flush()
-                stream_state["active"] = False
-            console.print("[bold red]API error:[/bold red] ", end="")
-            console.print(_format_api_error(exc, settings), markup=False)
-        except KeyboardInterrupt:
-            console.print("\n[yellow]Task interrupted.[/yellow]")
+            try:
+                _run_task(
+                    graph,
+                    risk_levels,
+                    thread_id,
+                    stripped,
+                    settings,
+                    console,
+                    verbose=verbose,
+                    stream_state=stream_state,
+                    model=model,
+                    memory=memory,
+                )
+            except (
+                openai.AuthenticationError,
+                openai.RateLimitError,
+                openai.APIConnectionError,
+                openai.APIStatusError,
+            ) as exc:
+                if stream_state["active"]:
+                    console.file.write("\n")
+                    console.file.flush()
+                    stream_state["active"] = False
+                console.print("[bold red]API error:[/bold red] ", end="")
+                console.print(_format_api_error(exc, settings), markup=False)
+            except KeyboardInterrupt:
+                console.print("\n[yellow]Task interrupted.[/yellow]")
+    finally:
+        _flush_tracers()
